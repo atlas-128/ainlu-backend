@@ -1,0 +1,433 @@
+const axios = require("axios");
+const cron = require("node-cron");
+const db = require("./db.cjs");
+const { DateTime } = require("luxon"); // 用于按美东时间计算
+
+// =================配置区域=================
+const PUSHOVER_CONFIG = {
+  userKey: "utavm97vtvp11wk41db4ccrgtc6v71",
+  appToken: "awqptfjxgxmhc7bx61h7xyiub9c3ez",
+  url: "https://api.pushover.net/1/messages.json",
+};
+// =========================================
+
+function initNotificationTables() {
+  db.prepare(`
+    CREATE TABLE IF NOT EXISTS notification_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      type TEXT, 
+      payload TEXT, 
+      status TEXT DEFAULT 'pending', 
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `).run();
+
+  db.prepare(`
+    CREATE TABLE IF NOT EXISTS notification_history (
+      ride_id INTEGER,
+      trigger_type TEXT, 
+      sent_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (ride_id, trigger_type)
+    )
+  `).run();
+  
+  console.log("通知系统数据库表初始化完成");
+}
+
+async function sendPushover(title, message, url = "") {
+  try {
+    const payload = {
+      token: PUSHOVER_CONFIG.appToken,
+      user: PUSHOVER_CONFIG.userKey,
+      title: title,
+      message: message,
+      url: url,
+      sound: "cashregister",
+    };
+
+    const response = await axios.post(PUSHOVER_CONFIG.url, payload);
+    if (response.status === 200) {
+      console.log(`[Pushover] 发送成功: ${title}`);
+      return true;
+    }
+  } catch (error) {
+    console.error(`[Pushover] 发送失败: ${error.message}`);
+    return false;
+  }
+}
+
+/**
+ * 将 "2025-11-29" 和 "15:20" 转换为 "25年11月29号周六15:20Am"
+ */
+//01是没有时间前面的空格
+function formatFancyTime01(dateStr, timeStr) {
+  if (!dateStr) return "";
+  
+  const dateObj = new Date(dateStr.replace(/-/g, "/")); // 兼容性处理
+  const year = String(dateObj.getFullYear()).slice(-2);
+  const month = dateObj.getMonth() + 1;
+  const day = dateObj.getDate();
+  const weekDay = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][dateObj.getDay()];
+  
+  //let resultDate = `${year}年${month}月${day}号${weekDay}`;
+  let resultDate = `${month}月${day}号${weekDay}`;
+
+  let resultTime = "";
+  if (timeStr) {
+    const [h, m] = timeStr.split(":").map(Number);
+    const padH = String(h).padStart(2, "0");
+    const padM = String(m).padStart(2, "0");
+    
+    let suffix = "";
+    if (h <= 12) {
+      suffix = "am";
+    } else {
+      suffix = "";
+    }
+    
+    resultTime = `${padH}:${padM}${suffix}`;
+  }
+
+  return `${resultDate}${resultTime}`.trim();
+}
+
+function formatFancyTime(dateStr, timeStr) {
+  if (!dateStr) return "";
+  
+  const dateObj = new Date(dateStr.replace(/-/g, "/"));
+  const year = String(dateObj.getFullYear()).slice(-2);
+  const month = dateObj.getMonth() + 1;
+  const day = dateObj.getDate();
+  const weekDay = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][dateObj.getDay()];
+  
+  let resultDate = `${year}年${month}月${day}号${weekDay}`;
+
+  let resultTime = "";
+  if (timeStr) {
+    const [h, m] = timeStr.split(":").map(Number);
+    const padH = String(h).padStart(2, "0");
+    const padM = String(m).padStart(2, "0");
+    
+    let suffix = "";
+    if (h < 13) {
+      suffix = "Am";
+    } else {
+      suffix = "";
+    }
+    
+    resultTime = `${padH}:${padM}${suffix}`;
+  }
+
+  return `${resultDate} ${resultTime}`.trim();
+}
+
+// 不带年份的人性化时间格式，例：11月29号周六09:00Am
+function formatFancyTimeNoYear(dateStr, timeStr) {
+  if (!dateStr) return "";
+
+  const dateObj = new Date(dateStr.replace(/-/g, "/")); // 兼容性
+  const month = dateObj.getMonth() + 1;
+  const day = dateObj.getDate();
+  const weekDay = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][dateObj.getDay()];
+
+  let resultDate = `${month}月${day}号${weekDay}`;
+
+  let resultTime = "";
+  if (timeStr) {
+    const [h, m] = timeStr.split(":").map(Number);
+    const padH = String(h).padStart(2, "0");
+    const padM = String(m).padStart(2, "0");
+
+    let suffix = "";
+    if (h < 13) {
+      suffix = "am";
+    } else {
+      suffix = "";
+    }
+
+    resultTime = `${padH}:${padM}${suffix}`;
+  }
+
+  return `${resultDate}${resultTime}`.trim();
+}
+
+function startQueueWorker() {
+  setInterval(() => {
+    const tasks = db.prepare(`
+      SELECT * FROM notification_queue 
+      WHERE status = 'pending' 
+      ORDER BY created_at ASC 
+      LIMIT 5
+    `).all();
+
+    for (const task of tasks) {
+      try {
+        const data = JSON.parse(task.payload);
+        
+        let title = "";
+        let msg = "";
+        
+        if (task.type === "new_ride") {
+          // 1. 处理 Title 中的时间 (created_at)
+          let titleTimeStr = "";
+          if (data.created_at) {
+            const [d, t] = data.created_at.split(" ");
+            const tShort = t ? t.substring(0, 5) : "";
+            titleTimeStr = formatFancyTime(d, tShort);
+          }
+
+          // 2. 确定标题类型 [车找人] 或 [人找车]
+          const typeText = data.type === "passenger" ? "[人找车]" : "[车找人]";
+          
+          // 4. 处理 Body 中的行程时间 (ride date)
+          const rideTimeFancy = formatFancyTime01(data.date, data.time);
+
+          // 标题: [类型]出发时间
+          title = `🆕${typeText}${rideTimeFancy}`;
+
+          // 内容
+          msg =
+            `ID: ${data.idn}\n` +
+            `从:${data.from}~:~到:${data.to}\n` +
+            `类型: [${data.type === "passenger" ? "人找车" : "车找人"}]\n` +
+            `出发具体时间: ${rideTimeFancy}（发布时间:${titleTimeStr})\n` +
+            `备注:${data.note2} `;
+        }
+
+        sendPushover(title, msg, "http://pincarpool.com").then(success => {
+          if (success) {
+            db.prepare("UPDATE notification_queue SET status = 'done' WHERE id = ?").run(task.id);
+          } else {
+            console.log(`[Queue] 任务 ${task.id} 暂缓，等待重试`);
+          }
+        });
+
+      } catch (err) {
+        console.error("处理任务出错", err);
+        db.prepare("UPDATE notification_queue SET status = 'failed' WHERE id = ?").run(task.id);
+      }
+    }
+  }, 5000);
+}
+
+/**
+ * 自动归档：发车后 24~25 小时之间归档行程
+ */
+function archiveRide(ride) {
+  try {
+    db.prepare(`
+      UPDATE rides
+      SET is_archived = 1
+      WHERE id = ? AND (is_archived = 0 OR is_archived IS NULL)
+    `).run(ride.id);
+
+    console.log(`[Archive] 行程已自动归档: ride_id = ${ride.id}, idn = ${ride.idn}`);
+  } catch (err) {
+    console.error(`[Archive] 行程自动归档失败 (ride_id = ${ride.id}):`, err.message);
+  }
+}
+
+/**
+ * === 核心：按美东时间 + 精确时间点 的定时提醒 ===
+ * 触发时间点（发车前）：
+ *  - 72 小时   -> 259200 秒
+ *  - 48 小时   -> 172800 秒
+ *  - 24 小时   -> 86400 秒
+ *  - 4  小时   -> 14400 秒
+ *  - 1  小时   -> 3600 秒
+ *  - 10 分钟   -> 600 秒
+ *  - 10 秒     -> 10 秒
+ * 另外：
+ *  - 发车后 24~25 小时之间自动归档
+ */
+function startScheduleWorker() {
+  // 每秒执行一次（node-cron 使用 6 个字段时包含“秒”）
+//  cron.schedule("* * * * * *", () => {
+   cron.schedule("* * * * *", () => {
+    // 当前时间（美东）
+    const now = DateTime.now().setZone("America/New_York");
+
+    const rides = db.prepare(`
+      SELECT * FROM rides 
+      WHERE is_archived = 0 OR is_archived IS NULL
+    `).all();
+
+    rides.forEach(ride => {
+      if (!ride.date) return;
+
+      const timeStr = ride.time && ride.time.length >= 4 ? ride.time : "00:00";
+
+      // 发车时间（美东）
+      const rideDateTime = DateTime.fromISO(`${ride.date}T${timeStr}`, {
+        zone: "America/New_York",
+      });
+
+      if (!rideDateTime.isValid) return;
+
+      // 距离发车还有多少秒（向下取整）
+      const diffSecondsRaw = rideDateTime.diff(now, "seconds").seconds;
+      const diffSec = Math.floor(diffSecondsRaw);
+
+      // ================== 新增：发车后自动归档 ==================
+      if (diffSec < 0) {
+        const pastSec = -diffSec; // 发车后已过去的秒数
+
+        // 发车后 24~25 小时之间自动归档
+        if (pastSec >= 86400 && pastSec <= 90000) {
+          archiveRide(ride);
+        }
+
+        // 已经过车，不再发提醒
+        return;
+      }
+      // =========================================================
+
+      let triggerType = null;
+      let title = null;
+
+      // 行程的人性化时间
+      const rideTimeFancy = formatFancyTimeNoYear(ride.date, ride.time);
+
+      // 根据剩余秒数精确匹配 7 个时间点
+      switch (diffSec) {
+        case 259200: // 72 小时前
+          triggerType = "T_minus_72h";
+          title = `由${ride.idn}发起的⏰行程, _72小时后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 172800: // 48 小时前
+          triggerType = "T_minus_48h";
+          title = `由${ride.idn}发起的⏰行程, _48小时后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 86400: // 24 小时前
+          triggerType = "T_minus_24h";
+          title = `由${ride.idn}发起的⏰行程, _24小时后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 14400: // 4 小时前
+          triggerType = "T_minus_4h";
+          title = `由${ride.idn}发起的⏰行程, _4小时后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 3600: // 1 小时前
+          triggerType = "T_minus_1h";
+          title = `由${ride.idn}发起的⏰行程, _1小时后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 600: // 10 分钟前 —— 文案已调整
+          triggerType = "T_minus_10min";
+          title = `由${ride.idn}发起的⏰行程, _10分钟后于 ${rideTimeFancy}点火发车!`;
+          break;
+
+        case 10: // 10 秒前
+          triggerType = "T_minus_10sec";
+          title = `由${ride.idn}发起的⏰行程,已经于此时${rideTimeFancy}点火发车了!`;
+          break;
+
+        default:
+          // 不是我们关注的 7 个时间点，直接返回
+          return;
+      }
+
+      // 实际发送（内部有防重复逻辑）
+      sendScheduledNotification(ride, triggerType, title);
+    });
+  });
+}
+
+// 保留旧版本（如果不需要可以删掉）
+function sendScheduledNotification_old(ride, triggerType, timeDesc) {
+  const history = db.prepare(
+    "SELECT * FROM notification_history WHERE ride_id = ? AND trigger_type = ?"
+  ).get(ride.id, triggerType);
+  if (history) return;
+
+  const title = `由${ride.idn}发起的⏰行程(${timeDesc})`;
+
+  // 使用新的人性化时间格式
+  const rideTimeFancy = formatFancyTimeNoYear(ride.date, ride.time);
+
+  const msg =
+    `行程 ID: ${ride.idn}\n` +
+    `时间: ${rideTimeFancy}\n` +
+    `路线: ${ride.from_place} -> ${ride.to_place}\n` +
+    `备注: ${ride.note2 || ""}`;
+
+  sendPushover(title, msg).then(success => {
+    if (success) {
+      db.prepare(
+        "INSERT INTO notification_history (ride_id, trigger_type) VALUES (?, ?)"
+      ).run(ride.id, triggerType);
+    }
+  });
+}
+
+/**
+ * 新版本：接收一个完整自定义标题 customTitle
+ */
+function sendScheduledNotification(ride, triggerType, customTitle) {
+  // 1. 先检查历史记录，防止重复发送
+  try {
+    const history = db.prepare(
+      "SELECT 1 FROM notification_history WHERE ride_id = ? AND trigger_type = ?"
+    ).get(ride.id, triggerType);
+    
+    if (history) return; 
+  } catch (err) {
+    console.error("读取通知历史出错:", err);
+    return;
+  }
+
+  // 使用人性化时间
+  const rideTimeFancy = formatFancyTimeNoYear(ride.date, ride.time);
+
+  const msg =
+    `行程 ID: ${ride.idn}\n` +
+    `时间: ${rideTimeFancy}\n` +
+    `路线: ${ride.from_place} -> ${ride.to_place}\n` +
+    `备注: ${ride.note2 || ""}`;
+
+  // 发送请求
+  sendPushover(customTitle, msg).then(success => {
+    if (success) {
+      try {
+        // 使用 INSERT OR IGNORE 避免重复主键导致崩溃
+        db.prepare(
+          "INSERT OR IGNORE INTO notification_history (ride_id, trigger_type) VALUES (?, ?)"
+        ).run(ride.id, triggerType);
+        
+        console.log(`[Notification] 已记录发送历史: ID ${ride.id} - ${triggerType}`);
+      } catch (dbErr) {
+        console.error(`[Notification Error] 写入历史失败 (ride: ${ride.id}):`, dbErr.message);
+      }
+    }
+  }).catch(netErr => {
+    console.error(`[Notification Network Error] Pushover 请求失败:`, netErr);
+  });
+}
+
+function enqueueNewRide(rideData) {
+  try {
+    const payload = JSON.stringify(rideData);
+    db.prepare("INSERT INTO notification_queue (type, payload) VALUES (?, ?)").run(
+      "new_ride",
+      payload
+    );
+    console.log(`[Queue] 新拼车已加入通知队列 ID: ${rideData.id}`);
+  } catch (err) {
+    console.error("加入队列失败", err);
+  }
+}
+
+function startService() {
+  initNotificationTables();
+  startQueueWorker();
+  startScheduleWorker();
+  console.log(">>> 通知服务监控已启动 (Pushover)");
+}
+
+module.exports = {
+  startService,
+  enqueueNewRide,
+};

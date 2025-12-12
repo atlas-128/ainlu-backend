@@ -1,0 +1,383 @@
+"use strict";
+
+const express = require("express");
+const cors = require("cors");
+const db = require("./db.cjs");
+const notificationService = require("./notificationService.cjs");
+const axios = require("axios");
+
+const app = express();
+const PORT = 3000;
+
+// 启动通知监控服务
+notificationService.startService();
+
+// 代理后获取真实 IP（你已开启 Nginx/代理就需要）
+app.set("trust proxy", true);
+
+app.use(cors());
+app.use(express.json());
+
+// ---------------------------
+// 工具：映射 rides 行
+// ---------------------------
+function mapRideRow(row) {
+  return {
+    id: row.id,
+    idn: row.idn,
+    idnote: row.idnote,
+    noteid: row.noteid,
+    from: row.from_place,
+    to: row.to_place,
+    date: row.date,
+    time: row.time,
+    seats: row.seats,
+    price: row.price,
+    note2: row.note2,
+    created_at: row.created_at,
+    type: row.type,
+    is_archived: row.is_archived,
+  };
+}
+
+// ---------------------------
+// 工具：提取客户端 IP（更安全）
+// ---------------------------
+function getClientIp(req) {
+  let ip =
+    (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    req.ip ||
+    req.socket?.remoteAddress ||
+    "";
+
+  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (ip === "::1") ip = "127.0.0.1";
+  return ip || "Unknown";
+}
+
+// ---------------------------
+// IP 地理信息：内存缓存（高效率）
+// ---------------------------
+const GEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const geoCache = new Map(); // ip -> { expiresAt, data }
+
+function getEmptyLocation() {
+  return {
+    country: "Unknown",
+    region: "Unknown",
+    city: "Unknown",
+    isp: "",
+    org: "",
+    lat: null,
+    lon: null,
+    timezone: "",
+    zip: "",
+  };
+}
+
+async function lookupGeo(ip) {
+  if (!ip || ip === "Unknown") return getEmptyLocation();
+  if (ip === "127.0.0.1" || ip === "localhost") {
+    const loc = getEmptyLocation();
+    loc.city = "Localhost";
+    return loc;
+  }
+
+  const cached = geoCache.get(ip);
+  const now = Date.now();
+  if (cached && cached.expiresAt > now) return cached.data;
+
+  const url = `http://ip-api.com/json/${encodeURIComponent(
+    ip
+  )}?fields=status,message,country,regionName,city,isp,org,lat,lon,timezone,zip,query`;
+
+  try {
+    const resp = await axios.get(url, { timeout: 2500 });
+    const loc = getEmptyLocation();
+
+    if (resp.data && resp.data.status === "success") {
+      loc.country = resp.data.country || "Unknown";
+      loc.region = resp.data.regionName || "Unknown";
+      loc.city = resp.data.city || "Unknown";
+      loc.isp = resp.data.isp || "";
+      loc.org = resp.data.org || "";
+      loc.lat = typeof resp.data.lat === "number" ? resp.data.lat : null;
+      loc.lon = typeof resp.data.lon === "number" ? resp.data.lon : null;
+      loc.timezone = resp.data.timezone || "";
+      loc.zip = resp.data.zip || "";
+    } else {
+      geoCache.set(ip, { expiresAt: now + 10 * 60 * 1000, data: loc }); // 10min
+      return loc;
+    }
+
+    geoCache.set(ip, { expiresAt: now + GEO_CACHE_TTL_MS, data: loc });
+    return loc;
+  } catch (e) {
+    const loc = getEmptyLocation();
+    geoCache.set(ip, { expiresAt: now + 5 * 60 * 1000, data: loc }); // 5min
+    return loc;
+  }
+}
+
+// ==========================================
+// 诊断接口：一眼看出连的是哪份库、rides 有多少条
+// ==========================================
+app.get("/api/db-info", (req, res) => {
+  try {
+    const databaseList = db.pragma("database_list"); // [{seq,name,file},...]
+    const ridesCount = db.prepare("SELECT COUNT(*) AS c FROM rides").get()?.c ?? null;
+    const ridesNotArchived =
+      db.prepare("SELECT COUNT(*) AS c FROM rides WHERE is_archived = 0 OR is_archived IS NULL")
+        .get()?.c ?? null;
+
+    const ridesColumns = db.prepare("PRAGMA table_info(rides)").all(); // [{cid,name,type,notnull,dflt_value,pk}...]
+
+    res.json({
+      database_list: databaseList,
+      rides_count: ridesCount,
+      rides_not_archived_count: ridesNotArchived,
+      rides_columns: ridesColumns,
+      env: {
+        DB_PATH: process.env.DB_PATH || null,
+        cwd: process.cwd(),
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: String(err?.message || err) });
+  }
+});
+
+// ==========================================
+// /api/visit：访问统计
+// ==========================================
+app.get("/api/visit", async (req, res) => {
+  try {
+    const clientIp = getClientIp(req);
+    console.log("检测到访问 IP:", clientIp);
+
+    db.prepare("UPDATE global_stats SET value = value + 1 WHERE key = 'views'").run();
+    const viewsRow = db.prepare("SELECT value FROM global_stats WHERE key = 'views'").get();
+    const totalViews = viewsRow ? viewsRow.value : 0;
+
+    const existingVisitor = db.prepare("SELECT * FROM visitors WHERE ip = ?").get(clientIp);
+
+    const nowIso = new Date().toISOString();
+    let locationData = getEmptyLocation();
+
+    if (!existingVisitor) {
+      locationData = await lookupGeo(clientIp);
+
+      db.prepare(`
+        INSERT INTO visitors (
+          ip, country, region, city, isp, org, lat, lon, timezone, zip,
+          query_at, created_at, last_seen, visit_count
+        ) VALUES (
+          @ip, @country, @region, @city, @isp, @org, @lat, @lon, @timezone, @zip,
+          @query_at, @created_at, @last_seen, @visit_count
+        )
+      `).run({
+        ip: clientIp,
+        country: locationData.country,
+        region: locationData.region,
+        city: locationData.city,
+        isp: locationData.isp,
+        org: locationData.org,
+        lat: locationData.lat,
+        lon: locationData.lon,
+        timezone: locationData.timezone,
+        zip: locationData.zip,
+        query_at: nowIso,
+        created_at: nowIso,
+        last_seen: nowIso,
+        visit_count: 1,
+      });
+    } else {
+      db.prepare(`
+        UPDATE visitors
+        SET visit_count = visit_count + 1,
+            last_seen = @last_seen
+        WHERE ip = @ip
+      `).run({ ip: clientIp, last_seen: nowIso });
+
+      locationData.country = existingVisitor.country || "Unknown";
+      locationData.region = existingVisitor.region || "Unknown";
+      locationData.city = existingVisitor.city || "Unknown";
+      locationData.isp = existingVisitor.isp || "";
+      locationData.org = existingVisitor.org || "";
+      locationData.lat = existingVisitor.lat ?? null;
+      locationData.lon = existingVisitor.lon ?? null;
+      locationData.timezone = existingVisitor.timezone || "";
+      locationData.zip = existingVisitor.zip || "";
+    }
+
+    const countRow = db.prepare("SELECT COUNT(*) as count FROM visitors").get();
+    const uniqueIpCount = countRow?.count ?? 0;
+
+    const oddNumbers = [1, 3, 5, 7, 9, 11];
+    const randomOdd = oddNumbers[Math.floor(Math.random() * oddNumbers.length)];
+    const heatScore = uniqueIpCount * randomOdd;
+
+    res.json({
+      ip: clientIp,
+      location: locationData,
+      totalViews,
+      uniqueIpCount,
+      heatScore,
+      randomFactor: randomOdd,
+    });
+  } catch (err) {
+    console.error("统计接口出错:", err);
+    res.json({
+      ip: "Unknown",
+      location: {},
+      totalViews: 0,
+      uniqueIpCount: 0,
+      heatScore: 0,
+      randomFactor: 1,
+    });
+  }
+});
+
+// ==========================================
+// GET /api/rides
+// ==========================================
+app.get("/api/rides", (req, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          id, idn, idnote, noteid,
+          from_place, to_place,
+          date, time, seats, price, note2, created_at, type,
+          is_archived
+        FROM rides
+        WHERE is_archived = 0 OR is_archived IS NULL
+        ORDER BY date ASC, time ASC, id DESC
+      `
+      )
+      .all();
+
+    res.json(rows.map(mapRideRow));
+  } catch (err) {
+    console.error("查询 rides 出错:", err);
+    res.status(500).json({ error: "Failed to fetch rides" });
+  }
+});
+
+// ==========================================
+// POST /api/rides
+// ==========================================
+app.post("/api/rides", (req, res) => {
+  try {
+    const body = req.body;
+
+    if (!body.idn || !body.from || !body.to || !body.date) {
+      return res.status(400).json({
+        error: "idn, from, to, date 为必填字段",
+      });
+    }
+
+    // 强制使用美国东部时间
+    const now = new Date();
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      hour12: false,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    const parts = formatter.formatToParts(now);
+    const getPart = (type) => parts.find((p) => p.type === type).value;
+    const formattedCreatedAt = `${getPart("year")}-${getPart("month")}-${getPart(
+      "day"
+    )} ${getPart("hour")}:${getPart("minute")}:${getPart("second")}`;
+
+    const insertStmt = db.prepare(`
+      INSERT OR REPLACE INTO rides (
+        id, idn, idnote, noteid,
+        from_place, to_place,
+        date, time, seats, price, note2, type,
+        created_at,
+        is_archived
+      ) VALUES (
+        @id, @idn, @idnote, @noteid,
+        @from_place, @to_place,
+        @date, @time, @seats, @price, @note2, @type,
+        @created_at,
+        @is_archived
+      )
+    `);
+
+    const rideData = {
+      id: body.id ?? Date.now(),
+      idn: body.idn,
+      idnote: body.idnote || "",
+      noteid: body.noteid || "",
+      from_place: body.from,
+      to_place: body.to,
+      date: body.date,
+      time: body.time || "",
+      seats: body.seats ?? 1,
+      price: body.price || "",
+      note2: body.note2 || "",
+      type: body.type || "driver",
+      created_at: formattedCreatedAt,
+      is_archived: typeof body.is_archived === "number" ? body.is_archived : 0,
+    };
+
+    const info = insertStmt.run(rideData);
+    console.log("插入成功，rowid=", info.lastInsertRowid);
+
+    res.status(201).json({ ok: true });
+
+    notificationService.enqueueNewRide({
+      id: rideData.id,
+      idn: rideData.idn,
+      from: rideData.from_place,
+      to: rideData.to_place,
+      date: rideData.date,
+      time: rideData.time,
+      type: rideData.type,
+      note2: rideData.note2,
+      created_at: rideData.created_at,
+    });
+  } catch (err) {
+    console.error("插入 ride 出错:", err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Failed to save ride" });
+    }
+  }
+});
+
+// ==========================================
+// DELETE /api/rides/:id
+// ==========================================
+app.delete("/api/rides/:id", (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      return res.status(400).json({ error: "Invalid id" });
+    }
+
+    const stmt = db.prepare(`UPDATE rides SET is_archived = 1 WHERE id=?`);
+    const info = stmt.run(id);
+
+    if (info.changes === 0) {
+      return res.status(404).json({ error: "Ride not found" });
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("删除 ride 出错:", err);
+    res.status(500).json({ error: "Failed to delete ride" });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running at http://localhost:${PORT}`);
+});
